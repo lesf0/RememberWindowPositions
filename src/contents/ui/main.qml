@@ -249,6 +249,52 @@ Item {
         return undefined;
     }
 
+    // KWin owns the frame of a maximized window and keeps the previous
+    // screen's geometry after a display configuration change; assigning
+    // frameGeometry to such a client is ignored. Re-applying the maximize
+    // state is what makes KWin recompute it, and toggling the state forces a
+    // recompute when the stored restored frame is stale.
+    function getMaximizeAreaForOutput(output) {
+        if (!output) return null;
+        return Workspace.clientArea(KWin.MaximizeArea, output, Workspace.currentDesktop);
+    }
+
+    function applyMaximizeState(client, maximizeMode, recordApplied) {
+        if (maximizeMode === undefined || maximizeMode === null) return false;
+        let horizontal = (maximizeMode & 2) != 0;
+        let vertical = (maximizeMode & 1) != 0;
+        let changed = false;
+        if (client.maximizeMode != maximizeMode) {
+            log('Applying maximize mode ' + maximizeMode + ' for ' + client.resourceClass);
+            client.setMaximize(horizontal, vertical);
+            changed = true;
+        } else if (maximizeMode == 3) {
+            let area = getMaximizeAreaForOutput(client.output);
+            let frame = client.frameGeometry;
+            if (area && (Math.abs(frame.x - area.x) > 1 || Math.abs(frame.y - area.y) > 1 || Math.abs(frame.width - area.width) > 1 || Math.abs(frame.height - area.height) > 1)) {
+                log('Maximized frame is stale for ' + client.resourceClass + ', forcing KWin to recompute it');
+                client.setMaximize(false, false);
+                client.setMaximize(true, true);
+                changed = true;
+            }
+        }
+        if (recordApplied) {
+            // Remember what we asked for so a later maximize-state change can
+            // be recognized as the user's intent instead of being undone.
+            client.rwp_appliedMaximize = maximizeMode;
+            client.rwp_maximizeAppliedAt = Date.now();
+        }
+        return changed;
+    }
+
+    function stopPlacementEnforcement(client, reason) {
+        log('Stopping placement enforcement for ' + client.resourceClass + ': ' + reason);
+        client.rwp_userInteracted = true;
+        delete client.rwp_enforceUntil;
+        delete client.rwp_placement;
+        delete client.rwp_appliedMaximize;
+    }
+
     function applyPlacementsForCurrentConfig() {
         if (!config.perDisplayConfigRestore) return;
         updateDisplayConfigKey();
@@ -260,9 +306,17 @@ Item {
             let windowConfig = getCurrentConfig(client);
             if (windowConfig.blocked || windowConfig.rememberNever) continue;
 
+            // A new display configuration is a fresh restore, including for
+            // windows that were moved manually under the previous one.
+            delete client.rwp_userInteracted;
+
             let applied = false;
             let placement = getPlacementFromClient(client);
-            if (placement && placement.width && placement.height) {
+            let targetMaximizeMode = placement && placement.maximizeMode !== undefined ? placement.maximizeMode : undefined;
+            if (targetMaximizeMode !== undefined) {
+                applyMaximizeState(client, targetMaximizeMode, true);
+            }
+            if (placement && placement.width && placement.height && (targetMaximizeMode === undefined || targetMaximizeMode == 0)) {
                 let output = getOutputFromSave(placement.serialNumber, placement.name);
                 if (output) {
                     let global = output.mapToGlobal(Qt.point(placement.x, placement.y));
@@ -270,15 +324,18 @@ Item {
                     applied = true;
                     log('Applied placement for ' + client.resourceClass + ' in configuration: ' + displayConfigKey);
                 }
+            } else if (targetMaximizeMode !== undefined && targetMaximizeMode != 0) {
+                applied = true;
+                log('Applied maximize mode for ' + client.resourceClass + ' in configuration: ' + displayConfigKey);
             }
             if (!applied) {
                 log('No placement for ' + client.resourceClass + ' in configuration: ' + displayConfigKey);
             }
-            if (applied && !client.tile && isClientWithinScreens(client)) {
+            if (applied && !client.tile && ((targetMaximizeMode !== undefined && targetMaximizeMode != 0) || isClientWithinScreens(client))) {
                 client.rwp_placement = placement;
                 client.rwp_enforceUntil = Date.now() + 30000;
             }
-            if (!isClientWithinScreens(client)) {
+            if ((targetMaximizeMode === undefined || targetMaximizeMode == 0) && !isClientWithinScreens(client)) {
                 let screen = getTargetScreenForClient(client);
                 if (screen) {
                     log('Clamping ' + client.resourceClass + ' to active screen');
@@ -296,13 +353,37 @@ Item {
         for (let i = 0; i < clients.length; i++) {
             let client = clients[i];
             if (!client.rwp_enforceUntil) continue;
+            if (client.rwp_userInteracted) {
+                stopPlacementEnforcement(client, 'user moved or resized the window');
+                continue;
+            }
             if (client.rwp_enforceUntil < now || !isValidWindow(client) || client.tile) {
                 delete client.rwp_enforceUntil;
                 delete client.rwp_placement;
+                delete client.rwp_appliedMaximize;
                 continue;
             }
             let placement = client.rwp_placement;
             if (!placement) continue;
+
+            let targetMaximizeMode = placement.maximizeMode;
+            if (targetMaximizeMode !== undefined) {
+                // Do not fight a maximize state the user changed after the
+                // restore. Applications that jump on their own never touch
+                // the maximize mode, so those windows are still corrected.
+                if (client.rwp_appliedMaximize !== undefined && client.maximizeMode != client.rwp_appliedMaximize && now - (client.rwp_maximizeAppliedAt || 0) > 3000) {
+                    stopPlacementEnforcement(client, 'maximize state changed externally');
+                    continue;
+                }
+                if (targetMaximizeMode != 0) {
+                    // The maximize state owns the frame; keep it applied
+                    // instead of writing frameGeometry.
+                    applyMaximizeState(client, targetMaximizeMode, false);
+                    continue;
+                }
+                applyMaximizeState(client, 0, false);
+            }
+
             let output = getOutputFromSave(placement.serialNumber, placement.name);
             if (!output) continue;
             let global = output.mapToGlobal(Qt.point(placement.x, placement.y));
@@ -326,6 +407,7 @@ Item {
                 serialNumber : saved.s,
                 name         : saved.n,
                 lastUsed     : saved.u || 0,
+                maximizeMode : saved.mx,
                 tile         : saved.t ? {
                     quick  : saved.t.q == 1,
                     x      : saved.t.x,
@@ -354,6 +436,7 @@ Item {
                 s : placement.serialNumber,
                 n : placement.name,
                 u : placement.lastUsed,
+                mx: placement.maximizeMode,
                 t : placement.tile ? {
                     q : placement.tile.quick ? 1 : 0,
                     x : placement.tile.x,
@@ -688,11 +771,14 @@ Item {
         if (client.deleted) return;
         if (!saveData) return;
         if (client.rwp_restoreBlocked) return;
+        // The user already placed this window by hand - never snap it back.
+        if (client.rwp_userInteracted) return;
         if (captionScore < config.minimumCaptionMatch) return;
         if (!config.restoreWindowsWithoutCaption && (!client.caption || client.caption.trim().length == 0)) return;
         updateDisplayConfigKey();
         let positionRestored = false;
         let sizeRestored = false;
+        let maximizeRestored = false;
         let virtualDesktopRestored = false;
         let minimizedRestored = false;
         let keepAboveRestored = false;
@@ -756,8 +842,17 @@ Item {
             log('Restoring frame geometry from ' + (perConfigPlacement ? 'display configuration placement' : placement ? 'legacy placement' : 'global position'));
             let savedWidth = placement && placement.width != undefined ? placement.width : saveData.width;
             let savedHeight = placement && placement.height != undefined ? placement.height : saveData.height;
+            let targetMaximizeMode = perConfigPlacement && perConfigPlacement.maximizeMode !== undefined ? perConfigPlacement.maximizeMode : undefined;
+            if (targetMaximizeMode !== undefined) {
+                maximizeRestored = applyMaximizeState(client, targetMaximizeMode, true);
+            }
+            let geometryOwnedByMaximize = targetMaximizeMode !== undefined && targetMaximizeMode != 0;
 
-            if (placement) {
+            if (geometryOwnedByMaximize) {
+                // KWin computes the frame of a maximized window itself; a raw
+                // frameGeometry write here would only fight the maximize state.
+                log('Skipping frame geometry restore - the maximize state owns the frame');
+            } else if (placement) {
                 log('Restoring frame geometry based on screen position');
                 let output = getOutputFromSave(placement.serialNumber, placement.name, client.resourceClass);
                 let positionGlobal = output != null ? output.mapToGlobal(Qt.point(placement.x, placement.y)) : client.pos;
@@ -883,8 +978,8 @@ Item {
                 keepBelowRestored = true;
             }
 
-            let tile = config.perDisplayConfigRestore ? (placement && placement.tile ? placement.tile : undefined) : saveData.tile;
-            if (tile && config.restoreTile && (!client.tile || config.restoreResizedQuickTile)) {
+            let tile = !geometryOwnedByMaximize && config.perDisplayConfigRestore ? (placement && placement.tile ? placement.tile : undefined) : saveData.tile;
+            if (!geometryOwnedByMaximize && tile && config.restoreTile && (!client.tile || config.restoreResizedQuickTile)) {
                 log('Attemptying to restore tile: ' + JSON.stringify(tile));
                 if (tile.quick && config.restoreResizedQuickTile || Math.ceil(client.frameGeometry.x) >= Math.floor(tile.x) && Math.ceil(client.frameGeometry.y) >= Math.floor(tile.y) && Math.floor(client.frameGeometry.x + client.frameGeometry.width) <= Math.ceil(tile.x + tile.width) && Math.floor(client.frameGeometry.y + client.frameGeometry.height) <= Math.ceil(tile.y + tile.height)) {
                     if (tile.quick) {
@@ -956,13 +1051,14 @@ Item {
                 }
             }
 
-            if (config.perDisplayConfigRestore && perConfigPlacement && perConfigPlacement.width && perConfigPlacement.height && (windowConfig.position || restoreSize) && !client.tile && isClientWithinScreens(client)) {
+            if (config.perDisplayConfigRestore && perConfigPlacement && perConfigPlacement.width && perConfigPlacement.height && (windowConfig.position || restoreSize) && !client.tile && (geometryOwnedByMaximize || isClientWithinScreens(client))) {
                 client.rwp_placement = perConfigPlacement;
                 client.rwp_enforceUntil = Date.now() + 30000;
             }
 
-            // Do not leave the window outside the current screens.
-            if (config.perDisplayConfigRestore && !isClientWithinScreens(client)) {
+            // Do not leave the window outside the current screens. A maximized
+            // frame is computed by KWin, so clamping it would only fight it.
+            if (!geometryOwnedByMaximize && config.perDisplayConfigRestore && !isClientWithinScreens(client)) {
                 log('Clamping window to the active screen');
                 let screen = getTargetScreenForClient(client);
                 if (screen) {
@@ -971,7 +1067,7 @@ Item {
             }
         }
 
-        logE(client.resourceClass + ' restored - z: ' + zRestored + ' positon: ' + positionRestored + ' size: ' + sizeRestored + ' desktop: ' + virtualDesktopRestored + ' minimized: ' + minimizedRestored + ' keepAbove: ' + keepAboveRestored + ' keepBelow: ' + keepBelowRestored + ' noBorder: ' + noBorderRestored + ' caption score: ' + captionScore + ' internalId: ' + client.internalId);
+        logE(client.resourceClass + ' restored - z: ' + zRestored + ' positon: ' + positionRestored + ' size: ' + sizeRestored + ' maximize: ' + maximizeRestored + ' desktop: ' + virtualDesktopRestored + ' minimized: ' + minimizedRestored + ' keepAbove: ' + keepAboveRestored + ' keepBelow: ' + keepBelowRestored + ' noBorder: ' + noBorderRestored + ' caption score: ' + captionScore + ' internalId: ' + client.internalId);
         log('- caption   save: ' + saveData.caption);
         log('- caption window: ' + client.caption);
     }
@@ -1355,6 +1451,23 @@ Item {
 
         client.closed.connect(onClosed);
 
+        // Only an interactive move/resize by the user sets client.move or
+        // client.resize; an application moving itself (Telegram-style jumps)
+        // does not. Use that to stop snapping the window back once the user
+        // has placed it, while still correcting app-driven changes.
+        if (!client.rwp_moveResizedListenerAdded) {
+            client.rwp_moveResizedListenerAdded = true;
+            try {
+                client.moveResizedChanged.connect(function() {
+                    if (client.move || client.resize) {
+                        stopPlacementEnforcement(client, 'user moved or resized the window');
+                    }
+                });
+            } catch (e) {
+                logE('Failed to connect moveResizedChanged listener: ' + e);
+            }
+        }
+
         function onClosed() {
             client.closed.disconnect(onClosed);
             if (client.rwp_captionListenerAdded) {
@@ -1598,6 +1711,7 @@ Item {
                 serialNumber : client.output.serialNumber,
                 name         : client.output.name,
                 tile         : tile,
+                maximizeMode : client.maximizeMode,
                 lastUsed     : Date.now()
             };
             // Carry over placements remembered for other display configurations,
@@ -2173,6 +2287,7 @@ Item {
                 serialNumber : client.output.serialNumber,
                 name         : client.output.name,
                 tile         : tile,
+                maximizeMode : client.maximizeMode,
                 lastUsed     : Date.now()
             };
 
@@ -2380,6 +2495,7 @@ Item {
                 serialNumber : client.output.serialNumber,
                 name         : client.output.name,
                 tile         : tileData,
+                maximizeMode : client.maximizeMode,
                 lastUsed     : Date.now()
             };
             let placements = {};
