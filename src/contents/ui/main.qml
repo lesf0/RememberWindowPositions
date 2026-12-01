@@ -2138,6 +2138,104 @@ Item {
         config.windows = convertedWindows;
     }
 
+    function saveCurrentLayout() {
+        updateDisplayConfigKey();
+        const clients = Workspace.stackingOrder;
+        for (let i = 0; i < clients.length; i++) {
+            let client = clients[i];
+            if (!isValidWindow(client)) continue;
+            if (client.rwp_restoreBlocked) continue;
+            let windowConfig = getCurrentConfig(client);
+            if (windowConfig.blocked || windowConfig.rememberNever) continue;
+
+            let name = client.resourceClass;
+            if (!config.windows[name]) {
+                config.windows[name] = {
+                    lastAccessTime: Date.now(),
+                    windowCount: 0,
+                    windowCountLastSession: 0,
+                    instantMatchRestored: 0,
+                    restoredTotal: 0,
+                    loading: [],
+                    closed: [],
+                    saved: []
+                };
+            }
+            let windowData = config.windows[name];
+            let caption = client.caption.toString();
+            let convertedPosition = client.output.mapFromGlobal(client.pos);
+            let tile = convertTileData(client);
+            let placement = {
+                x            : convertedPosition.x,
+                y            : convertedPosition.y,
+                width        : client.width,
+                height       : client.height,
+                serialNumber : client.output.serialNumber,
+                name         : client.output.name,
+                tile         : tile,
+                lastUsed     : Date.now()
+            };
+
+            let placements = {};
+            if (client.rwp_save && client.rwp_save.placements) {
+                Object.assign(placements, client.rwp_save.placements);
+            }
+            let existing = windowData.saved.find((s) => s.caption == caption);
+            if (existing && existing.placements) {
+                Object.assign(placements, existing.placements);
+            }
+            let liveWindow = findLiveBackupWindow(parseLiveBackups(), name, caption);
+            if (liveWindow && liveWindow.P) {
+                Object.assign(placements, convertPlacementsFromSettings(liveWindow.P));
+            }
+            placements[displayConfigKey] = placement;
+            limitPlacements(placements);
+
+            let save = {
+                caption        : caption,
+                x              : client.x,
+                y              : client.y,
+                width          : client.width,
+                height         : client.height,
+                minimized      : client.minimized,
+                keepAbove      : client.keepAbove,
+                keepBelow      : client.keepBelow,
+                noBorder       : client.noBorder,
+                stackingOrder  : i,
+                desktopNumber  : client.onAllDesktops ? -1 : client.desktops[0].x11DesktopNumber,
+                activities     : [...client.activities],
+                closeTime      : Date.now(),
+                rememberAlways : windowConfig.rememberAlways,
+                singleWindow   : windowConfig.window,
+                position       : {
+                    x            : convertedPosition.x,
+                    y            : convertedPosition.y,
+                    serialNumber : client.output.serialNumber,
+                    name         : client.output.name
+                },
+                sessionRestore : false,
+                alreadyMatched : false,
+                tile           : tile,
+                mouseTilerAuto : (client.mt_autoRestore ? client.mt_autoRestore : 0),
+                placements     : placements
+            };
+
+            if (existing) {
+                windowData.saved[windowData.saved.indexOf(existing)] = save;
+            } else {
+                windowData.saved.push(save);
+            }
+            client.rwp_save = save;
+            windowData.lastAccessTime = Date.now();
+            if (windowData.windowCount > 0) {
+                windowData.windowCountLastSession = windowData.windowCount;
+            }
+        }
+        saveWindowsToSettings(false);
+        log('Saved current layout for display configuration: ' + displayConfigKey);
+        onScreenDisplay.show('Saved window layout', 'document-save');
+    }
+
     function saveWindowsToSettings(shutdown) {
         if (config.onlySaveOnShutdown && !shutdown) return;
         clearSessionRestoreSaves();
@@ -2684,6 +2782,13 @@ Item {
                     break;
             }
         }
+    }
+
+    ShortcutHandler {
+        name: "Remember Window Positions: Save Current Layout"
+        text: "Remember Window Positions: Save Current Layout"
+        sequence: "Meta+Ctrl+Shift+S"
+        onActivated: saveCurrentLayout()
     }
 
     DBusCall {
